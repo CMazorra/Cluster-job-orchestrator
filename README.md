@@ -14,6 +14,9 @@ Ray-Phase1/
   tests/              pruebas unitarias, sin Ray
   docs/               arquitectura, contrato, mapa de dependencias y registros de experimentos
   requirements.txt
+Go-Phase2/
+  replication/        réplica del estado del controlador: máquina de estados determinista, sin red ni reloj propios
+  replication/sim/    simulador determinista: red con pérdidas, retrasos, duplicados y particiones; caídas; comprobación de invariantes
 AI_USE.md             declaración de uso de asistentes de IA
 ```
 
@@ -72,3 +75,15 @@ python experiments/overload.py                    # muchas más réplicas que CP
 Cada script imprime sus comprobaciones (`[OK]` o `[FAIL]`) y termina con código 1 si alguna falla. Con `--output` guarda los resultados en JSON y, donde existe, `--events` guarda el historial de eventos en JSONL. Entre ejecuciones conviene hacer `ray stop --force`.
 
 **Antes de medir tiempos, comprueba el reloj de WSL.** Si el reloj de Windows está desincronizado, el de WSL salta (se observaron saltos de ±35 s) y Ray alarga las esperas mucho más allá de su plazo, lo que falsea los resultados. Sincroniza Windows (*Configuración → Hora e idioma → Sincronizar ahora*) y comprueba durante al menos dos minutos que `time.time()` y `time.monotonic()` avanzan igual.
+
+## Simulador de la replicación (Go)
+
+Requiere Go 1.27 o posterior. No necesita Docker ni red: cinco réplicas, la red, los discos y el reloj son simulados, y cada ejecución queda determinada por su semilla.
+
+```sh
+cd Go-Phase2
+go test ./...                                           # pruebas de la réplica y 200 semillas por perfil de fallos
+go test ./replication/sim/ -seeds 5000 -timeout 30m -v  # más semillas
+```
+
+Tras cada evento se comprueban las invariantes: un líder por término como máximo, ningún cambio aceptado se pierde, el par `(state_term, version)` de cada disco nunca baja, ningún líder sustituido confirma una petición posterior a la elección de otro, ninguna operación se aplica dos veces, un voto por réplica y término, ningún éxito ni lectura sin mayoría, lecturas linealizables y progreso al final de la ejecución. Una prueba aparte reinicializa discos a propósito (fuera de la garantía) para comprobar que el comprobador lo detecta. Si una semilla falla, el mensaje indica la semilla y la invariante, y la ejecución se repite igual con `Run(DefaultOptions(semilla))`.

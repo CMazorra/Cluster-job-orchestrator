@@ -1,0 +1,69 @@
+package sim
+
+import (
+	"flag"
+	"strings"
+	"testing"
+)
+
+var seeds = flag.Int("seeds", 200, "number of seeds for the randomized runs")
+
+func TestDeterministic(t *testing.T) {
+	a, b := Run(DefaultOptions(42)), Run(DefaultOptions(42))
+	if a.Stats != b.Stats || strings.Join(a.Violations, "\n") != strings.Join(b.Violations, "\n") {
+		t.Fatalf("same seed gave different runs:\n%+v\n%+v", a.Stats, b.Stats)
+	}
+}
+
+func TestInvariantsHoldUnderFaults(t *testing.T) {
+	runSeeds(t, DefaultOptions)
+}
+
+// Fast restarts make a replica come back within the same election, which is
+// when a vote or a term that was not saved would be forgotten.
+func TestInvariantsHoldUnderFastRestarts(t *testing.T) {
+	runSeeds(t, FastRestartOptions)
+}
+
+func runSeeds(t *testing.T, options func(uint64) Options) {
+	t.Helper()
+	var total Stats
+	for seed := uint64(1); seed <= uint64(*seeds); seed++ {
+		res := Run(options(seed))
+		if len(res.Violations) > 0 {
+			t.Fatalf("seed %d:\n%s", seed, strings.Join(res.Violations, "\n"))
+		}
+		st := res.Stats
+		total.Messages += st.Messages
+		total.Dropped += st.Dropped
+		total.Duplicated += st.Duplicated
+		total.Crashes += st.Crashes
+		total.Partitions += st.Partitions
+		total.Terms += st.Terms
+		total.CommittedLast += st.CommittedLast
+		total.Acked += st.Acked
+		total.Reads += st.Reads
+		total.Superseded += st.Superseded
+		total.Unavailable += st.Unavailable
+		total.SessionsOpened += st.SessionsOpened
+	}
+	t.Logf("%d seeds: %+v", *seeds, total)
+	if total.Acked == 0 || total.Reads == 0 || total.Crashes == 0 || total.Partitions == 0 {
+		t.Fatal("runs did not exercise writes, reads, crashes and partitions")
+	}
+}
+
+// A checker that never fails proves nothing. Reinitializing disks after a
+// crash breaks the disk assumption, which must lose accepted changes.
+func TestCheckerCatchesReinitializedDisks(t *testing.T) {
+	for seed := uint64(1); seed <= 50; seed++ {
+		opt := DefaultOptions(seed)
+		opt.ReinitDisks = true
+		opt.CrashRate = 0.2
+		if res := Run(opt); len(res.Violations) > 0 {
+			t.Logf("seed %d caught: %s", seed, res.Violations[0])
+			return
+		}
+	}
+	t.Fatal("reinitialized disks went unnoticed in 50 seeds")
+}

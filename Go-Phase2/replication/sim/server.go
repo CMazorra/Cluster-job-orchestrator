@@ -14,6 +14,9 @@ import (
 type appState struct {
 	Ops     []string                 `json:"ops"`
 	Clients map[string]*clientRecord `json:"clients,omitempty"`
+	// Orch is only used in runs with agents. It is shared, never modified in
+	// place: a change clones it first.
+	Orch *orchState `json:"orch,omitempty"`
 }
 
 // clientRecord is the session state of one client: the current session, and
@@ -84,9 +87,14 @@ type server struct {
 	s       *Sim
 	r       *replication.Replica
 	waiting []*pending
+	ctl     *control
 }
 
-func newServer(s *Sim, r *replication.Replica) *server { return &server{s: s, r: r} }
+func newServer(s *Sim, r *replication.Replica) *server {
+	sv := &server{s: s, r: r}
+	sv.ctl = newControl(sv)
+	return sv
+}
 
 func (sv *server) respond(req clientRequest, resp clientResponse) {
 	resp.Nonce = req.Nonce
@@ -143,6 +151,9 @@ func (sv *server) handle(req clientRequest) {
 			outcome = "applied"
 			next := cloneApp(a)
 			next.Ops = append(next.Ops, req.Op)
+			if sv.s.opt.Agents > 0 {
+				applyScale(next, req.Op, sv.s.opt.InitialDesired)
+			}
 			nr := next.record(key)
 			nr.LastSession, nr.LastSeq, nr.LastResp = req.Session, req.Seq, "ok:"+req.Op
 			return encodeApp(next), true
@@ -199,10 +210,13 @@ func (sv *server) tick() {
 		}
 	}
 	sv.waiting = kept
+	if sv.s.opt.Agents > 0 {
+		sv.ctl.tick()
+	}
 }
 
 func cloneApp(a *appState) *appState {
-	n := &appState{Ops: append([]string(nil), a.Ops...), Clients: map[string]*clientRecord{}}
+	n := &appState{Ops: append([]string(nil), a.Ops...), Clients: map[string]*clientRecord{}, Orch: a.Orch}
 	for k, v := range a.Clients {
 		c := *v
 		n.Clients[k] = &c
@@ -275,6 +289,9 @@ func (c *client) issue() {
 	case c.s.rng.IntN(10) < 7:
 		c.nextOp++
 		c.pendingOp = fmt.Sprintf("c%d-%d", c.id, c.nextOp)
+		if c.s.opt.Agents > 0 && !c.s.inQuiet() && c.s.rng.IntN(10) < 2 {
+			c.pendingOp += fmt.Sprintf("%s%d", scaleMarker, c.s.rng.IntN(c.s.opt.MaxDesired+1))
+		}
 		c.seq++
 		req.Kind, req.Session, req.Seq, req.Op = reqWrite, c.session, c.seq, c.pendingOp
 	default:

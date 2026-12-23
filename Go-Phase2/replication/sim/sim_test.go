@@ -67,3 +67,50 @@ func TestCheckerCatchesReinitializedDisks(t *testing.T) {
 	}
 	t.Fatal("reinitialized disks went unnoticed in 50 seeds")
 }
+
+func TestAgentsDeterministic(t *testing.T) {
+	a, b := Run(AgentOptions(42)), Run(AgentOptions(42))
+	if a.Stats != b.Stats || strings.Join(a.Violations, "\n") != strings.Join(b.Violations, "\n") {
+		t.Fatalf("same seed gave different runs:\n%+v\n%+v", a.Stats, b.Stats)
+	}
+}
+
+func TestAgentInvariantsHoldUnderFaults(t *testing.T) {
+	var total Stats
+	for seed := uint64(1); seed <= uint64(*seeds); seed++ {
+		res := Run(AgentOptions(seed))
+		if len(res.Violations) > 0 {
+			t.Fatalf("seed %d:\n%s", seed, strings.Join(res.Violations, "\n"))
+		}
+		st := res.Stats
+		total.ProcsStarted += st.ProcsStarted
+		total.Renewals += st.Renewals
+		total.AgentsLost += st.AgentsLost
+		total.SelfStops += st.SelfStops
+		total.AgentCrashes += st.AgentCrashes
+		total.AgentPauses += st.AgentPauses
+		total.AgentIsolations += st.AgentIsolations
+		total.Hangs += st.Hangs
+		total.Crashes += st.Crashes
+		total.Partitions += st.Partitions
+		total.Acked += st.Acked
+	}
+	t.Logf("%d seeds: %+v", *seeds, total)
+	if total.AgentsLost == 0 || total.AgentPauses == 0 || total.Hangs == 0 || total.AgentCrashes == 0 {
+		t.Fatal("runs did not exercise lost agents, pauses, hangs and agent crashes")
+	}
+}
+
+// Giving agents up right after an election, without waiting L + delta,
+// starts replacements while the originals still run.
+func TestCheckerCatchesNoElectionWait(t *testing.T) {
+	for seed := uint64(1); seed <= 100; seed++ {
+		opt := AgentOptions(seed)
+		opt.MutantNoElectionWait = true
+		if res := Run(opt); len(res.Violations) > 0 {
+			t.Logf("seed %d caught: %s", seed, res.Violations[0])
+			return
+		}
+	}
+	t.Fatal("giving agents up without waiting after an election went unnoticed in 100 seeds")
+}

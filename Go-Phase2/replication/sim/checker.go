@@ -55,6 +55,8 @@ type checker struct {
 	progress   map[int]int // client -> completed operations in the quiet period
 
 	cache map[string]*appState
+
+	ag agentChecker
 }
 
 func newChecker(s *Sim) *checker {
@@ -73,6 +75,7 @@ func newChecker(s *Sim) *checker {
 		progress:       map[int]int{},
 		cache:          map[string]*appState{},
 		quietStart:     -1,
+		ag:             newAgentChecker(),
 	}
 }
 
@@ -121,6 +124,7 @@ func (c *checker) onSave(id replication.ReplicaID, p replication.Persistent) {
 		c.violate("invariant 1: two different states share the pair %v", cur)
 	}
 	c.statesByKey[cur] = st.Data
+	c.onOrchSaved(c.decode(st.Data).Orch, false)
 	ops := c.decode(st.Data).Ops
 	if len(ops) != len(c.opsOf(st.Data)) {
 		c.violate("invariant 5: replica %d state %v applies an operation twice", id, cur)
@@ -158,6 +162,7 @@ func (c *checker) updateCommitted(t uint64) {
 		c.violate("committed state %v was never saved", pair{t, v})
 		return
 	}
+	c.onOrchSaved(c.decode(data).Orch, true)
 	ops := c.opsOf(data)
 	for op := range ops {
 		c.committedUnion[op] = true
@@ -269,4 +274,5 @@ func (c *checker) finish() {
 			c.violate("invariant 9: client %d completed nothing in the quiet period that started at %v", i, c.quietStart)
 		}
 	}
+	c.finishAgents()
 }

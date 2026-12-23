@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"time"
 
+	"orchestrator/agent"
 	"orchestrator/replication"
 )
 
@@ -50,6 +51,30 @@ type Options struct {
 	ReplicaConfig func(id replication.ReplicaID, members []replication.ReplicaID) replication.Config
 	ServerTimeout time.Duration // a server waits this long before answering "unavailable"
 	ClientRetry   time.Duration // a client repeats an unanswered request after this
+
+	// Agents is the number of agent nodes; 0 runs the replication alone.
+	Agents            int
+	AgentCPU          float64
+	AgentConfig       agent.Config  // ID, CPU, labels and replicas are set per node
+	LeaseSlack        time.Duration // delta: an agent is given up after L + delta
+	MaxMissed         int           // K
+	ReconcileInterval time.Duration
+	InitialDesired    int
+	MaxDesired        int     // clients set targets in [0, MaxDesired]
+	ClockDrift        float64 // agent clocks run at 1 +- up to this rate
+
+	AgentCrashRate   float64 // per agent per second; the container restarts later
+	AgentPauseRate   float64 // per agent per second (docker pause)
+	AgentIsolateRate float64 // per agent per second: cut from every replica
+	AgentFaultMin    time.Duration
+	AgentFaultMax    time.Duration
+	HangRate         float64 // per process per second; it stops answering and counting
+	ProcCrashRate    float64 // per process per second
+
+	// MutantNoElectionWait makes a new leader give agents up without waiting
+	// L + delta from its election. It breaks the lease rule on purpose, to
+	// show that the checker catches it.
+	MutantNoElectionWait bool
 }
 
 // DefaultOptions returns a hostile but recoverable run of 60 s.
@@ -77,6 +102,32 @@ func DefaultOptions(seed uint64) Options {
 		ServerTimeout: 2 * time.Second,
 		ClientRetry:   3 * time.Second,
 	}
+}
+
+// AgentOptions adds three agents to the default run, with their own faults:
+// container crashes, pauses, isolation from the replicas, hung and crashing
+// processes, and clocks that drift by up to 1 %. The quiet period is longer
+// because a lost agent is only replaced after L + delta.
+func AgentOptions(seed uint64) Options {
+	o := DefaultOptions(seed)
+	o.Quiet = 25 * time.Second
+	o.Agents = 3
+	o.AgentCPU = 2
+	o.AgentConfig = agent.DefaultConfig("", 0, nil, replicaCount)
+	o.LeaseSlack = 1 * time.Second
+	o.MaxMissed = 3
+	o.ReconcileInterval = 500 * time.Millisecond
+	o.InitialDesired = 2
+	o.MaxDesired = 3
+	o.ClockDrift = 0.01
+	o.AgentCrashRate = 0.01
+	o.AgentPauseRate = 0.015
+	o.AgentIsolateRate = 0.02
+	o.AgentFaultMin = 200 * time.Millisecond
+	o.AgentFaultMax = 12 * time.Second
+	o.HangRate = 0.03
+	o.ProcCrashRate = 0.005
+	return o
 }
 
 // FastRestartOptions crash replicas often and restart them within
@@ -111,6 +162,15 @@ type Stats struct {
 	Superseded     int `json:"session_superseded"`
 	Unavailable    int `json:"unavailable_answers"`
 	SessionsOpened int `json:"sessions_opened"`
+
+	ProcsStarted    int `json:"procs_started"`
+	Renewals        int `json:"lease_renewals"`
+	AgentsLost      int `json:"agents_given_up"`
+	SelfStops       int `json:"procs_stopped_by_own_deadline"`
+	AgentCrashes    int `json:"agent_crashes"`
+	AgentPauses     int `json:"agent_pauses"`
+	AgentIsolations int `json:"agent_isolations"`
+	Hangs           int `json:"hangs"`
 }
 
 const replicaCount = 5
@@ -123,6 +183,14 @@ const (
 	evClientResp
 	evRestart
 	evHeal
+	evAgentReq
+	evAgentResp
+	evAgentTimeout
+	evAgentRestart
+	evAgentResume
+	evProcStep
+	evProcKilled
+	evProbeAnswer
 )
 
 type event struct {
@@ -135,6 +203,13 @@ type event struct {
 	req      clientRequest
 	resp     clientResponse
 	client   int
+
+	node  int // agent node, from 1
+	inst  string
+	probe uint64
+	nonce uint64
+	areq  agentRequest
+	aresp agentResponse
 }
 
 type eventQueue []*event
@@ -172,6 +247,7 @@ type Sim struct {
 	down     int
 
 	clients []*client
+	agents  []*agentNode
 	check   *checker
 	stats   Stats
 	fatal   error
@@ -208,6 +284,7 @@ func newSim(opt Options) *Sim {
 	for i := 0; i < opt.Clients; i++ {
 		s.clients = append(s.clients, newClient(s, i))
 	}
+	s.newAgents()
 	return s
 }
 
@@ -254,6 +331,9 @@ func (s *Sim) run() {
 		}
 		if !s.inQuiet() {
 			s.injectFaults()
+			if s.opt.Agents > 0 {
+				s.injectAgentFaults()
+			}
 		}
 		for _, id := range s.members {
 			if r := s.replicas[id]; r != nil {
@@ -269,6 +349,7 @@ func (s *Sim) run() {
 		for _, c := range s.clients {
 			c.tick()
 		}
+		s.tickAgents()
 	}
 	if s.fatal == nil {
 		s.check.finish()
@@ -306,6 +387,8 @@ func (s *Sim) handle(e *event) {
 		}
 	case evHeal:
 		s.heal()
+	default:
+		s.handleAgentEvent(e)
 	}
 }
 
@@ -428,6 +511,9 @@ func (s *Sim) partition() {
 			break
 		}
 	}
+	for _, n := range s.agents {
+		n.side = s.rng.IntN(2)
+	}
 	s.parted = true
 	s.stats.Partitions++
 	s.push(&event{at: s.now + s.uniform(s.opt.PartitionMin, s.opt.PartitionMax), kind: evHeal})
@@ -447,6 +533,7 @@ func (s *Sim) startQuiet() {
 			s.push(&event{at: s.now, kind: evRestart, to: id})
 		}
 	}
+	s.quietAgents()
 	s.check.quietStart = s.now
 }
 

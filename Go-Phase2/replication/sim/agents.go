@@ -113,7 +113,11 @@ func (s *Sim) agentActions(n *agentNode, acts []agent.Action) {
 			s.startProc(n, x)
 		case agent.KillProcess:
 			if p := n.procs[x.InstanceID]; p != nil && !p.dead {
-				s.push(&event{at: s.now + s.uniform(time.Millisecond, 30*time.Millisecond), kind: evProcKilled, node: n.idx, inst: x.InstanceID})
+				at := s.now + s.uniform(time.Millisecond, 30*time.Millisecond)
+				if s.opt.SlowKills && s.now < p.hungTill {
+					at = p.hungTill + s.uniform(time.Millisecond, s.opt.AgentFaultMax)
+				}
+				s.push(&event{at: at, kind: evProcKilled, node: n.idx, inst: x.InstanceID})
 			}
 		case agent.SetLease:
 			if p := n.procs[x.InstanceID]; p != nil && x.Until > p.until {
@@ -260,9 +264,7 @@ func (s *Sim) handleAgentEvent(e *event) {
 			case agUnavailable:
 				n.a.OnUnavailable(now)
 			case agReregister:
-				if resp.Incarnation == n.a.Incarnation() {
-					return n.a.OnReregister(now, resp.Term)
-				}
+				return n.a.OnReregister(now, resp.Term, resp.Incarnation)
 			case agOK:
 				if resp.Reg.Incarnation != 0 {
 					return n.a.OnRegisterResponse(now, resp.Reg)

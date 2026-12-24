@@ -76,9 +76,25 @@ func TestAgentsDeterministic(t *testing.T) {
 }
 
 func TestAgentInvariantsHoldUnderFaults(t *testing.T) {
+	runAgentSeeds(t, AgentOptions)
+}
+
+// Kills that take seconds to take effect leave the processes' own deadlines
+// as the only defense: an agent must never extend the deadline of a process
+// it has ordered to die.
+func TestAgentInvariantsHoldWithSlowKills(t *testing.T) {
+	runAgentSeeds(t, func(seed uint64) Options {
+		o := AgentOptions(seed)
+		o.SlowKills = true
+		return o
+	})
+}
+
+func runAgentSeeds(t *testing.T, options func(uint64) Options) {
+	t.Helper()
 	var total Stats
 	for seed := uint64(1); seed <= uint64(*seeds); seed++ {
-		res := Run(AgentOptions(seed))
+		res := Run(options(seed))
 		if len(res.Violations) > 0 {
 			t.Fatalf("seed %d:\n%s", seed, strings.Join(res.Violations, "\n"))
 		}
@@ -113,4 +129,28 @@ func TestCheckerCatchesNoElectionWait(t *testing.T) {
 		}
 	}
 	t.Fatal("giving agents up without waiting after an election went unnoticed in 100 seeds")
+}
+
+// A hung process abandoned after K missed probes, and slow to die, holds its
+// slot until its end is confirmed, so its replacement never counts next to it.
+func TestAbandonedAttemptsKeepTheirSlot(t *testing.T) {
+	for seed := uint64(1); seed <= uint64(*seeds); seed++ {
+		if res := Run(HangOptions(seed)); len(res.Violations) > 0 {
+			t.Fatalf("seed %d:\n%s", seed, strings.Join(res.Violations, "\n"))
+		}
+	}
+}
+
+// Releasing an abandoned attempt at once starts its replacement while the
+// hung process may still wake and count (design, section 7.3).
+func TestCheckerCatchesReleasingAbandoned(t *testing.T) {
+	for seed := uint64(1); seed <= 100; seed++ {
+		opt := HangOptions(seed)
+		opt.MutantReleaseAbandoned = true
+		if res := Run(opt); len(res.Violations) > 0 {
+			t.Logf("seed %d caught: %s", seed, res.Violations[0])
+			return
+		}
+	}
+	t.Fatal("releasing abandoned attempts at once went unnoticed in 100 seeds")
 }

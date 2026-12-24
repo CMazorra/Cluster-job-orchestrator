@@ -132,7 +132,7 @@ func (o *orchState) release(agentID string, inc uint64) {
 }
 
 // observe applies the latest report of one agent.
-func (o *orchState) observe(rep agent.HeartbeatRequest, maxMissed int) {
+func (o *orchState) observe(rep agent.HeartbeatRequest, maxMissed int, releaseAbandoned bool) {
 	rec := o.Agents[rep.AgentID]
 	if rec == nil || rec.Lost || rec.Incarnation != rep.Incarnation {
 		return
@@ -161,7 +161,7 @@ func (o *orchState) observe(rep agent.HeartbeatRequest, maxMissed int) {
 				continue
 			}
 			if in.Missed >= maxMissed {
-				a.State, a.Released = stateFailed, false // abandoned: wait for its end
+				a.State, a.Released = stateFailed, releaseAbandoned // abandoned: wait for its end
 			} else {
 				a.State = stateUnknown
 			}
@@ -538,7 +538,7 @@ func (c *control) cycle() {
 		o := cloneOrch(a.Orch, s.opt.InitialDesired)
 		for _, id := range o.sortedAgents() {
 			if rep, ok := c.reports[id]; ok {
-				o.observe(rep, s.opt.MaxMissed)
+				o.observe(rep, s.opt.MaxMissed, s.opt.MutantReleaseAbandoned)
 			}
 		}
 		for _, id := range o.sortedAgents() {

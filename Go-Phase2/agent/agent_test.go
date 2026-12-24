@@ -196,7 +196,7 @@ func TestReregisterKillsAndForgets(t *testing.T) {
 	a := registered(t)
 	seq := beat(t, a, 100*ms)
 	a.OnHeartbeatResponse(150*ms, HeartbeatResponse{Term: 1, Incarnation: 1, RenewedSeq: seq, Assigned: list("job/1")})
-	acts := a.OnReregister(200*ms, 1)
+	acts := a.OnReregister(200*ms, 1, 1)
 	if got := kills(acts); len(got) != 1 {
 		t.Fatalf("kills %v", got)
 	}
@@ -236,5 +236,68 @@ func TestProbesCountMissedAnswers(t *testing.T) {
 	}
 	if r := firstReport(t, last); r.Status != Unanswered || r.Missed != 2 {
 		t.Fatalf("report %+v", r)
+	}
+}
+
+// A process ordered to die keeps its own deadline: renewals extend only the
+// processes the agent still wants. Here the kill of job/1, from the retired
+// incarnation, has not taken effect when the new incarnation gets its lease.
+func TestRenewalSkipsProcessesBeingKilled(t *testing.T) {
+	a := registered(t)
+	seq := beat(t, a, 100*ms)
+	a.OnHeartbeatResponse(150*ms, HeartbeatResponse{Term: 1, Incarnation: 1, RenewedSeq: seq, Assigned: list("job/1")})
+	if got := kills(a.OnReregister(200*ms, 1, 1)); len(got) != 1 || got[0] != "job/1" {
+		t.Fatalf("kills %v", got)
+	}
+	a.Tick(250 * ms)
+	a.OnRegisterResponse(300*ms, RegisterResponse{Term: 1, BootID: 7, Incarnation: 2})
+	seq = beat(t, a, 300*ms)
+	acts := a.OnHeartbeatResponse(350*ms, HeartbeatResponse{Term: 1, Incarnation: 2, RenewedSeq: seq, Assigned: list("job/2")})
+	if a.LeaseUntil() == 0 {
+		t.Fatal("not renewed")
+	}
+	for _, act := range acts {
+		if sl, ok := act.(SetLease); ok && sl.InstanceID == "job/1" {
+			t.Fatalf("the deadline of a process being killed was extended: %+v", sl)
+		}
+	}
+	// The same holds inside one incarnation: job/2 is ordered to stop and
+	// a later renewal leaves its deadline alone.
+	seq = beat(t, a, 800*ms)
+	if got := kills(a.OnHeartbeatResponse(850*ms, HeartbeatResponse{Term: 1, Incarnation: 2, RenewedSeq: seq})); len(got) != 1 || got[0] != "job/2" {
+		t.Fatalf("kills %v", got)
+	}
+	seq = beat(t, a, 1300*ms)
+	for _, act := range a.OnHeartbeatResponse(1350*ms, HeartbeatResponse{Term: 1, Incarnation: 2, RenewedSeq: seq}) {
+		if _, ok := act.(SetLease); ok {
+			t.Fatalf("a renewal extended a process being killed: %+v", act)
+		}
+	}
+}
+
+// A 410 for an earlier incarnation can arrive after the agent registered
+// again: it answers a heartbeat that was still in flight. It must not retire
+// the new incarnation.
+func TestLate410ForEarlierIncarnationIsIgnored(t *testing.T) {
+	a := registered(t)
+	beat(t, a, 100*ms)
+	a.OnReregister(150*ms, 1, 1)
+	a.Tick(200 * ms)
+	a.OnRegisterResponse(250*ms, RegisterResponse{Term: 1, BootID: 7, Incarnation: 2})
+	seq := beat(t, a, 250*ms)
+	a.OnHeartbeatResponse(300*ms, HeartbeatResponse{Term: 1, Incarnation: 2, RenewedSeq: seq, Assigned: list("job/1")})
+	if acts := a.OnReregister(350*ms, 1, 1); len(acts) != 0 {
+		t.Fatalf("a late 410 for incarnation 1 acted: %v", acts)
+	}
+	if a.Incarnation() != 2 || a.LeaseUntil() == 0 {
+		t.Fatalf("incarnation %d, lease %v after a late 410", a.Incarnation(), a.LeaseUntil())
+	}
+	if got := a.Running(); len(got) != 1 || got[0] != "job/1" {
+		t.Fatalf("running %v", got)
+	}
+	// job/1 was started by incarnation 2 and must still not start twice.
+	seq = beat(t, a, 800*ms)
+	if got := starts(a.OnHeartbeatResponse(850*ms, HeartbeatResponse{Term: 1, Incarnation: 2, RenewedSeq: seq, Assigned: list("job/1")})); len(got) != 0 {
+		t.Fatalf("started again: %v", got)
 	}
 }

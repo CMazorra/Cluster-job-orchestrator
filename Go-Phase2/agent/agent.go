@@ -234,8 +234,14 @@ func (a *Agent) OnHeartbeatResponse(now time.Duration, resp HeartbeatResponse) [
 	var out []Action
 	if until := sent + a.cfg.Lease; until > a.leaseUntil {
 		a.leaseUntil = until
-		for _, id := range a.Running() {
-			out = append(out, SetLease{InstanceID: id, Until: until})
+		for _, id := range a.sortedChildren() {
+			// A process already ordered to die keeps the deadline it had: it
+			// is the safety net for a kill that takes long to take effect,
+			// and it may belong to a retired incarnation whose attempt the
+			// leader has already released.
+			if c := a.children[id]; c.alive() && c.killReason == "" {
+				out = append(out, SetLease{InstanceID: id, Until: until})
+			}
 		}
 	}
 	out = append(out, a.checkLease(now)...)
@@ -301,12 +307,15 @@ func (a *Agent) OnUnavailable(now time.Duration) { a.nextTarget() }
 
 func (a *Agent) nextTarget() { a.target = a.target%a.cfg.Replicas + 1 }
 
-// OnReregister handles a 410: the leader retired this incarnation. Every
-// process is killed and the agent registers again. Processes already
-// started keep their slot in children until their end is confirmed, but none
-// of them belongs to the new incarnation.
-func (a *Agent) OnReregister(now time.Duration, term uint64) []Action {
-	if term < a.maxTerm || a.incarnation == 0 {
+// OnReregister handles a 410: the leader retired incarnation. If that is the
+// current one, every process is killed and the agent registers again.
+// Processes already started keep their slot in children until their end is
+// confirmed, but none of them belongs to the new incarnation. A late 410 for
+// an earlier incarnation, sent to one of the heartbeats still in flight when
+// that incarnation was retired, is ignored: acting on it would kill the
+// processes of the new incarnation and forget which attempts it started.
+func (a *Agent) OnReregister(now time.Duration, term, incarnation uint64) []Action {
+	if term < a.maxTerm || a.incarnation == 0 || incarnation != a.incarnation {
 		return nil
 	}
 	a.observeTerm(term)

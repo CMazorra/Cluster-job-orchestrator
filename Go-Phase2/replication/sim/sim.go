@@ -71,10 +71,19 @@ type Options struct {
 	HangRate         float64 // per process per second; it stops answering and counting
 	ProcCrashRate    float64 // per process per second
 
+	// SlowKills makes a SIGKILL sent to a hung process take effect only
+	// some time after the process wakes, up to AgentFaultMax, so it may go
+	// on counting meanwhile. It stands for any kill that takes long to take
+	// effect; the process's own deadline is what must stop it.
+	SlowKills bool
+
 	// MutantNoElectionWait makes a new leader give agents up without waiting
 	// L + delta from its election. It breaks the lease rule on purpose, to
 	// show that the checker catches it.
 	MutantNoElectionWait bool
+	// MutantReleaseAbandoned releases an attempt abandoned after K missed
+	// probes at once, without waiting for its end (design, section 7.3).
+	MutantReleaseAbandoned bool
 }
 
 // DefaultOptions returns a hostile but recoverable run of 60 s.
@@ -127,6 +136,26 @@ func AgentOptions(seed uint64) Options {
 	o.AgentFaultMax = 12 * time.Second
 	o.HangRate = 0.03
 	o.ProcCrashRate = 0.005
+	return o
+}
+
+// HangOptions isolates the abandonment of hung processes: the replicas and
+// the network are healthy, agents neither crash, pause nor get isolated, and
+// processes hang often, for up to 12 s, and are slow to die. A hung process is
+// abandoned after K missed probes and may wake before its own deadline, while
+// the kill ordered by its agent has not taken effect yet: only the rule that
+// an abandoned attempt keeps its slot until its end is confirmed (design,
+// section 7.3) keeps it from counting next to its replacement.
+func HangOptions(seed uint64) Options {
+	o := AgentOptions(seed)
+	o.DropRate, o.DupRate, o.LongDelayRate = 0, 0, 0
+	o.CrashRate, o.PartitionRate = 0, 0
+	o.AgentCrashRate, o.AgentPauseRate, o.AgentIsolateRate = 0, 0, 0
+	o.ProcCrashRate = 0
+	o.Clients = 0 // the target stays fixed: no scale-down stops a hung process first
+	o.HangRate = 0.2
+	o.AgentFaultMin = 6 * time.Second
+	o.SlowKills = true
 	return o
 }
 

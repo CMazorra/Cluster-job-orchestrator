@@ -20,6 +20,7 @@ type agentNode struct {
 	offset time.Duration
 	rate   float64
 
+	downSince  time.Duration // when the container last crashed
 	paused     bool
 	deferred   []func() // deliveries held while paused, in arrival order
 	isolatedTo time.Duration
@@ -47,6 +48,7 @@ type proc struct {
 	until    time.Duration // node-local deadline
 	progress uint64
 	hungTill time.Duration // global time; hung while now < hungTill
+	stuck    bool          // hung from the start; only a kill ends it
 	dead     bool
 }
 
@@ -143,6 +145,11 @@ func (s *Sim) startProc(n *agentNode, x agent.StartProcess) {
 	n.nextPID++
 	p := &proc{id: x.InstanceID, node: n, pid: n.nextPID, interval: time.Duration(x.IntervalMs) * time.Millisecond, until: x.LeaseUntil}
 	n.procs[x.InstanceID] = p
+	if s.opt.StuckStartRate > 0 && !s.inQuiet() && s.rng.Float64() < s.opt.StuckStartRate {
+		p.stuck = true
+		p.hungTill = s.opt.Duration + time.Hour
+		s.stats.StuckStarts++
+	}
 	s.stats.ProcsStarted++
 	s.check.onProcStart(p)
 	n.a.OnProcessStarted(x.InstanceID, p.pid)
@@ -341,6 +348,7 @@ func (s *Sim) crashAgent(n *agentNode) {
 		s.endProc(n.procs[id])
 	}
 	n.a = nil
+	n.downSince = s.now
 	n.paused = false
 	n.deferred = nil
 	s.stats.AgentCrashes++
@@ -369,7 +377,9 @@ func (s *Sim) quietAgents() {
 			s.push(&event{at: s.now, kind: evAgentResume, node: n.idx})
 		}
 		for _, p := range n.procs {
-			p.hungTill = 0
+			if !p.stuck {
+				p.hungTill = 0
+			}
 		}
 	}
 }

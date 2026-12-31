@@ -169,6 +169,17 @@ func (o *orchState) observe(rep agent.HeartbeatRequest, maxMissed int, releaseAb
 	}
 }
 
+// silence marks what an agent was running when it stopped reporting. It counts
+// no missed probe: the attempts are RUNNING again if the agent comes back, and
+// FAILED only if it is given up.
+func (o *orchState) silence(agentID string) {
+	for _, a := range o.Attempts {
+		if a.Agent == agentID && a.State == stateRunning {
+			a.State = stateUnknown
+		}
+	}
+}
+
 // reconcile moves the attempts towards the target.
 func (o *orchState) reconcile() {
 	var occupied []*attempt
@@ -367,12 +378,13 @@ type control struct {
 	electedAt time.Duration // when this replica saw itself leader of term
 	lastSeen  map[string]time.Duration
 	reports   map[string]agent.HeartbeatRequest
+	reported  map[string]time.Duration // when the report in reports arrived
 	nextCycle time.Duration
 	waiting   []*agentPending
 }
 
 func newControl(sv *server) *control {
-	return &control{sv: sv, lastSeen: map[string]time.Duration{}, reports: map[string]agent.HeartbeatRequest{}}
+	return &control{sv: sv, lastSeen: map[string]time.Duration{}, reports: map[string]agent.HeartbeatRequest{}, reported: map[string]time.Duration{}}
 }
 
 // sync starts the memory of a new term. The election instant it records is
@@ -389,6 +401,7 @@ func (c *control) sync() {
 	}
 	c.lastSeen = map[string]time.Duration{}
 	c.reports = map[string]agent.HeartbeatRequest{}
+	c.reported = map[string]time.Duration{}
 	c.nextCycle = c.sv.s.now
 }
 
@@ -421,6 +434,7 @@ func (c *control) handle(req agentRequest) {
 		if prev, ok := c.reports[id]; !ok || hb.Incarnation > prev.Incarnation ||
 			(hb.Incarnation == prev.Incarnation && hb.Seq > prev.Seq) {
 			c.reports[id] = hb
+			c.reported[id] = s.now
 		}
 		b, err := r.ConfirmLeadership()
 		if err != nil {
@@ -533,12 +547,17 @@ func (c *control) cycle() {
 	s, r := c.sv.s, c.sv.r
 	now := s.now
 	giveUp := s.opt.AgentConfig.Lease + s.opt.LeaseSlack
+	var decided *orchState
 	_, out, err := r.Propose(now, func(data []byte) ([]byte, bool) {
 		a := s.check.decode(data)
 		o := cloneOrch(a.Orch, s.opt.InitialDesired)
+		decided = o
 		for _, id := range o.sortedAgents() {
 			if rep, ok := c.reports[id]; ok {
 				o.observe(rep, s.opt.MaxMissed, s.opt.MutantReleaseAbandoned)
+			}
+			if now-max(c.electedAt, c.reported[id]) > s.opt.AgentSilence {
+				o.silence(id) // after observe: that report is no longer news
 			}
 		}
 		for _, id := range o.sortedAgents() {
@@ -558,8 +577,10 @@ func (c *control) cycle() {
 		}
 		o.reconcile()
 		o.place(func(id string) bool {
-			t, ok := c.lastSeen[id]
-			return ok && now-t < s.opt.AgentConfig.Lease
+			// The election instant does not count: a new leader only places
+			// on agents that have reported to it.
+			t, ok := c.reported[id]
+			return ok && now-t <= s.opt.AgentSilence
 		})
 		next := cloneApp(a)
 		next.Orch = o
@@ -572,5 +593,6 @@ func (c *control) cycle() {
 	if err != nil {
 		return
 	}
+	s.check.onCycle(decided, c.electedAt)
 	s.sendAll(r.ID(), out)
 }

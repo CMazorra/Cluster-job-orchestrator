@@ -131,10 +131,11 @@ func TestIgnoresOlderTermAndOlderList(t *testing.T) {
 	a := registered(t)
 	s1 := beat(t, a, 100*ms)
 	s2 := beat(t, a, 600*ms)
-	a.OnHeartbeatResponse(700*ms, HeartbeatResponse{Term: 2, Incarnation: 1, RenewedSeq: s2, Assigned: list("job/1")})
-	// An answer from the replaced leader of term 1 renews nothing.
+	a.OnHeartbeatResponse(700*ms, HeartbeatResponse{Term: 2, Incarnation: 1, RenewedSeq: s1, Assigned: list("job/1")})
+	// An answer from the replaced leader of term 1 renews nothing, even when
+	// it answers a newer heartbeat, which would otherwise extend the lease.
 	before := a.LeaseUntil()
-	acts := a.OnHeartbeatResponse(750*ms, HeartbeatResponse{Term: 1, Incarnation: 1, RenewedSeq: s1})
+	acts := a.OnHeartbeatResponse(750*ms, HeartbeatResponse{Term: 1, Incarnation: 1, RenewedSeq: s2})
 	if len(acts) != 0 || a.LeaseUntil() != before {
 		t.Fatal("an answer from an older term was applied")
 	}
@@ -152,10 +153,16 @@ func TestKillsEverythingBeforeTheLeaseEnds(t *testing.T) {
 	a := registered(t)
 	seq := beat(t, a, 10*ms)
 	a.OnHeartbeatResponse(50*ms, HeartbeatResponse{Term: 1, Incarnation: 1, RenewedSeq: seq, Assigned: list("job/1")})
-	// No more renewals. At L - m every process is killed.
+	// No more renewals. At L - m every process is killed, healthy or not.
 	var killed []string
 	for now := 100 * ms; now <= 8*time.Second; now += 50 * ms {
-		killed = append(killed, kills(a.Tick(now))...)
+		acts := a.Tick(now)
+		for _, act := range acts {
+			if p, ok := act.(Probe); ok {
+				a.OnProbeAnswer(now, p.InstanceID, p.ProbeID, 42, 1)
+			}
+		}
+		killed = append(killed, kills(acts)...)
 		if len(killed) > 0 {
 			if now < 10*ms+7500*ms {
 				t.Fatalf("killed at %v, before L - m", now)
@@ -236,6 +243,58 @@ func TestProbesCountMissedAnswers(t *testing.T) {
 	}
 	if r := firstReport(t, last); r.Status != Unanswered || r.Missed != 2 {
 		t.Fatalf("report %+v", r)
+	}
+}
+
+// runUnanswered renews the lease and lets every probe of job/1 time out until
+// the agent kills it, and returns that moment, or 0 if it never does. The
+// probe numbered answer (from 1), if any, is answered.
+func runUnanswered(t *testing.T, a *Agent, until time.Duration, answer int) time.Duration {
+	t.Helper()
+	seen := 0
+	for now := 10 * ms; now <= until; now += 10 * ms {
+		for _, act := range a.Tick(now) {
+			switch x := act.(type) {
+			case SendHeartbeat:
+				a.OnHeartbeatResponse(now, HeartbeatResponse{Term: 1, Incarnation: 1, RenewedSeq: x.Req.Seq, Assigned: list("job/1")})
+			case Probe:
+				if seen++; seen == answer {
+					a.OnProbeAnswer(now, "job/1", x.ProbeID, 42, 1)
+				}
+			case KillProcess:
+				return now
+			}
+		}
+	}
+	return 0
+}
+
+// A process that hangs before its first answer would stay PENDING forever,
+// since a missed probe does not count there: the agent kills it after K
+// missed probes and reports its confirmed end.
+func TestKillsProcessThatNeverAnswers(t *testing.T) {
+	a := registered(t)
+	at := runUnanswered(t, a, 20*time.Second, 0)
+	// Started at 10 ms, first probe 0.5 s later, then K = 3 probes of 2 s.
+	if at < 6500*ms || at > 6600*ms {
+		t.Fatalf("killed at %v", at)
+	}
+	// Asking is not confirming: it is not over until its exit is seen.
+	if r := firstReport(t, beatReq(t, a, at+500*ms)); r.Status != Starting {
+		t.Fatalf("report before the exit: %+v", r)
+	}
+	a.OnProcessExit(at+600*ms, "job/1")
+	if r := firstReport(t, beatReq(t, a, at+600*ms)); r.Status != Exited || r.ExitReason != ExitNoAnswer {
+		t.Fatalf("report after the exit: %+v", r)
+	}
+}
+
+// Once a process has answered, giving it up is the leader's decision.
+func TestProcessThatAnsweredIsNotKilledByTheAgent(t *testing.T) {
+	for _, answer := range []int{1, 3} {
+		if at := runUnanswered(t, registered(t), 30*time.Second, answer); at != 0 {
+			t.Fatalf("answered probe %d, killed at %v", answer, at)
+		}
 	}
 }
 

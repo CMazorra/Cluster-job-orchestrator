@@ -4,6 +4,7 @@ import (
 	"flag"
 	"strings"
 	"testing"
+	"time"
 )
 
 var seeds = flag.Int("seeds", 200, "number of seeds for the randomized runs")
@@ -139,6 +140,57 @@ func TestAbandonedAttemptsKeepTheirSlot(t *testing.T) {
 			t.Fatalf("seed %d:\n%s", seed, strings.Join(res.Violations, "\n"))
 		}
 	}
+}
+
+// A process that hangs before its first answer is killed and replaced, so the
+// target is still reached.
+func TestStuckStartsAreReplaced(t *testing.T) {
+	stuck := 0
+	for seed := uint64(1); seed <= uint64(*seeds); seed++ {
+		res := Run(StuckStartOptions(seed))
+		if len(res.Violations) > 0 {
+			t.Fatalf("seed %d:\n%s", seed, strings.Join(res.Violations, "\n"))
+		}
+		stuck += res.Stats.StuckStarts
+	}
+	if stuck == 0 {
+		t.Fatal("no process hung at the start")
+	}
+}
+
+// Without that rule, a stuck process keeps its slot and never counts.
+func TestCheckerCatchesStuckStartsLeftAlone(t *testing.T) {
+	expectViolation(t, "invariant 13", func(seed uint64) Options {
+		opt := StuckStartOptions(seed)
+		opt.AgentConfig.MaxMissed = 1 << 30
+		return opt
+	})
+}
+
+// A leader that ignores the silence of an agent goes on calling its attempts
+// RUNNING, and placing new ones on it, until it gives the agent up.
+func TestCheckerCatchesIgnoredSilence(t *testing.T) {
+	ignored := func(seed uint64) Options {
+		opt := AgentOptions(seed)
+		opt.AgentSilence = time.Hour
+		return opt
+	}
+	expectViolation(t, "invariant 15", ignored)
+	expectViolation(t, "invariant 16", ignored)
+}
+
+// expectViolation runs up to 100 seeds until one breaks the given invariant.
+func expectViolation(t *testing.T, invariant string, options func(seed uint64) Options) {
+	t.Helper()
+	for seed := uint64(1); seed <= 100; seed++ {
+		for _, v := range Run(options(seed)).Violations {
+			if strings.Contains(v, invariant+":") {
+				t.Logf("seed %d caught: %s", seed, v)
+				return
+			}
+		}
+	}
+	t.Fatalf("no violation of %s in 100 seeds", invariant)
 }
 
 // Releasing an abandoned attempt at once starts its replacement while the

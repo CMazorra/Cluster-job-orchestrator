@@ -24,18 +24,24 @@ type procTruth struct {
 //  12. each attempt is started at most once, on one agent, and an attempt ID
 //     in a committed state never changes what it replaces;
 //  13. progress: at the end of the quiet period, exactly the target number
-//     of processes is counting;
+//     of processes is counting, and the state calls them all RUNNING;
 //  14. replicate first, act after: a process is only started for an attempt
-//     that is already in a committed state.
+//     that is already in a committed state;
+//  15. no stale RUNNING: a leader that reconciles does not call an attempt
+//     RUNNING once its agent has been down for longer than the silence limit
+//     plus the slowest message;
+//  16. no attempt is placed on an agent that has been down for longer than
+//     the same limit.
 type agentChecker struct {
 	committed map[string]bool // every attempt seen in a committed state
 	truth     map[string]*procTruth
 	replaces  map[string]string   // attempt -> the attempt it replaces
 	children  map[string][]string // attempt -> attempts that replace it
+	placed    map[string]bool     // attempts a leader has already placed
 }
 
 func newAgentChecker() agentChecker {
-	return agentChecker{committed: map[string]bool{}, truth: map[string]*procTruth{}, replaces: map[string]string{}, children: map[string][]string{}}
+	return agentChecker{committed: map[string]bool{}, truth: map[string]*procTruth{}, replaces: map[string]string{}, children: map[string][]string{}, placed: map[string]bool{}}
 }
 
 func (c *checker) truthOf(id string) *procTruth {
@@ -114,6 +120,33 @@ func (c *checker) onOrchSaved(o *orchState, committed bool) {
 	}
 }
 
+// onCycle checks the state a leader, elected at electedAt, has just decided.
+func (c *checker) onCycle(o *orchState, electedAt time.Duration) {
+	opt := c.s.opt
+	limit := opt.ReconcileInterval + 2*time.Second + max(opt.MaxDelay, opt.LongDelayMax)
+	for _, a := range o.Attempts {
+		if a.Agent == "" || c.ag.placed[a.ID] {
+			continue
+		}
+		c.ag.placed[a.ID] = true
+		for _, n := range c.s.agents {
+			if n.id == a.Agent && n.a == nil && c.s.now-n.downSince > limit {
+				c.violate("invariant 16: %s placed at %v on %s, down since %v", a.ID, c.s.now, n.id, n.downSince)
+			}
+		}
+	}
+	for _, n := range c.s.agents {
+		if n.a != nil || c.s.now-max(n.downSince, electedAt) <= limit {
+			continue
+		}
+		for _, a := range o.Attempts {
+			if a.Agent == n.id && a.State == stateRunning {
+				c.violate("invariant 15: %s still RUNNING at %v on %s, down since %v", a.ID, c.s.now, n.id, n.downSince)
+			}
+		}
+	}
+}
+
 // finishAgents checks progress at the end of the run against the newest
 // committed state.
 func (c *checker) finishAgents() {
@@ -145,5 +178,16 @@ func (c *checker) finishAgents() {
 	}
 	if counting != desired {
 		c.violate("invariant 13: %d processes counting at the end, target %d", counting, desired)
+	}
+	running := 0
+	if o != nil {
+		for _, a := range o.Attempts {
+			if a.State == stateRunning {
+				running++
+			}
+		}
+	}
+	if running != desired {
+		c.violate("invariant 13: %d attempts RUNNING at the end, target %d", running, desired)
 	}
 }

@@ -71,7 +71,7 @@ type Agent struct {
 // on every start of the agent process.
 func New(cfg Config, bootID uint64, now time.Duration) (*Agent, error) {
 	if cfg.ID == "" || cfg.Replicas < 1 || cfg.Lease <= cfg.LeaseMargin || cfg.HeartbeatInterval <= 0 ||
-		cfg.MaxInFlight < 1 || cfg.ProbeInterval <= 0 || cfg.ProbeTimeout <= 0 || cfg.RequestTimeout <= 0 {
+		cfg.MaxInFlight < 1 || cfg.ProbeInterval <= 0 || cfg.ProbeTimeout <= 0 || cfg.RequestTimeout <= 0 || cfg.MaxMissed < 1 {
 		return nil, ErrBadConfig
 	}
 	return &Agent{
@@ -188,6 +188,14 @@ func (a *Agent) probes(now time.Duration) []Action {
 			c.probeID = 0
 			c.missed++
 			c.nextProbe = now
+			if !c.answered && c.missed >= a.cfg.MaxMissed && c.killReason == "" {
+				// It hung before its first answer. The leader cannot tell it
+				// from one that is still starting, so it is ended here and
+				// reported as dead once its exit is confirmed.
+				c.killReason = ExitNoAnswer
+				out = append(out, KillProcess{InstanceID: id})
+				continue
+			}
 		}
 		if c.probeID == 0 && now >= c.nextProbe {
 			a.probeSeq++

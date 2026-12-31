@@ -77,6 +77,15 @@ type Options struct {
 	// effect; the process's own deadline is what must stop it.
 	SlowKills bool
 
+	// AgentSilence is how long a leader goes without a new report from an
+	// agent before it stops calling its attempts RUNNING and placing new
+	// ones on it.
+	AgentSilence time.Duration
+
+	// StuckStartRate is the probability that a new process hangs from the
+	// start and never wakes: only a kill ends it, not even the quiet period.
+	StuckStartRate float64
+
 	// MutantNoElectionWait makes a new leader give agents up without waiting
 	// L + delta from its election. It breaks the lease rule on purpose, to
 	// show that the checker catches it.
@@ -125,6 +134,7 @@ func AgentOptions(seed uint64) Options {
 	o.AgentConfig = agent.DefaultConfig("", 0, nil, replicaCount)
 	o.LeaseSlack = 1 * time.Second
 	o.MaxMissed = 3
+	o.AgentSilence = 2 * time.Second
 	o.ReconcileInterval = 500 * time.Millisecond
 	o.InitialDesired = 2
 	o.MaxDesired = 3
@@ -156,6 +166,14 @@ func HangOptions(seed uint64) Options {
 	o.HangRate = 0.2
 	o.AgentFaultMin = 6 * time.Second
 	o.SlowKills = true
+	return o
+}
+
+// StuckStartOptions adds to the agent run processes that hang before their
+// first answer and never wake.
+func StuckStartOptions(seed uint64) Options {
+	o := AgentOptions(seed)
+	o.StuckStartRate = 0.25
 	return o
 }
 
@@ -200,6 +218,7 @@ type Stats struct {
 	AgentPauses     int `json:"agent_pauses"`
 	AgentIsolations int `json:"agent_isolations"`
 	Hangs           int `json:"hangs"`
+	StuckStarts     int `json:"stuck_starts"`
 }
 
 const replicaCount = 5

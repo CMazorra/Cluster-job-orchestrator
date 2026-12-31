@@ -31,10 +31,11 @@ const (
 type ExitReason string
 
 const (
-	ExitOrdered  ExitReason = "ordered"  // not in the assigned list any more
-	ExitLease    ExitReason = "lease"    // the agent's lease ran out
-	ExitDied     ExitReason = "died"     // it ended on its own
-	ExitShutdown ExitReason = "shutdown" // the agent is shutting down
+	ExitOrdered  ExitReason = "ordered"   // not in the assigned list any more
+	ExitLease    ExitReason = "lease"     // the agent's lease ran out
+	ExitDied     ExitReason = "died"      // it ended on its own
+	ExitShutdown ExitReason = "shutdown"  // the agent is shutting down
+	ExitNoAnswer ExitReason = "no_answer" // it never answered a probe
 )
 
 // InstanceReport is one entry of a heartbeat.
@@ -153,10 +154,11 @@ type Config struct {
 	LeaseMargin       time.Duration // m: processes are killed at lease end - m
 	ProbeInterval     time.Duration
 	ProbeTimeout      time.Duration
+	MaxMissed         int // K: probes a new process may miss before its first answer
 }
 
 // DefaultConfig returns the configured timings: heartbeat every 0.5 s,
-// L = 8 s, m = 0.5 s, probes every 0.5 s with a 2 s timeout.
+// L = 8 s, m = 0.5 s, probes every 0.5 s with a 2 s timeout, K = 3.
 func DefaultConfig(id string, cpu float64, labels []string, replicas int) Config {
 	return Config{
 		ID:                id,
@@ -170,5 +172,6 @@ func DefaultConfig(id string, cpu float64, labels []string, replicas int) Config
 		LeaseMargin:       500 * time.Millisecond,
 		ProbeInterval:     500 * time.Millisecond,
 		ProbeTimeout:      2 * time.Second,
+		MaxMissed:         3,
 	}
 }

@@ -327,7 +327,12 @@ func (r *Replica) onAppendResponse(from ReplicaID, m AppendResponse) error {
 	if m.Round > r.ackedRound[from] {
 		r.ackedRound[from] = m.Round
 	}
-	if m.HasState && m.StateTerm == r.p.Term && m.Version > r.match[from] {
+	if !m.HasState {
+		// The first round of a term carries the state, so this follower lost
+		// its disk after that. Forget what it had, or it would get no state
+		// until the next change. What was accepted stays accepted.
+		delete(r.match, from)
+	} else if m.StateTerm == r.p.Term && m.Version > r.match[from] {
 		r.match[from] = m.Version
 	}
 	r.updateProgress()

@@ -238,3 +238,49 @@ func TestResponseWithHigherTermDemotesLeader(t *testing.T) {
 		t.Fatal("a response with a higher term must demote the leader")
 	}
 }
+
+// A follower that comes back without its disk during the same term must get
+// the state again, even though it had confirmed it before.
+func TestLeaderSendsStateAgainAfterLostDisk(t *testing.T) {
+	r := elect(t)
+	term, version := r.Term(), r.LatestState().Version
+	for _, id := range []ReplicaID{2, 3, 4, 5} {
+		if _, err := r.Receive(0, id, AppendResponse{Term: term, OK: true, Round: 1, HasState: true, StateTerm: term, Version: version}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	round := func(now time.Duration) map[ReplicaID]AppendRequest {
+		out, err := r.Tick(now)
+		if err != nil || len(out) != 4 {
+			t.Fatalf("round: %d messages, error %v", len(out), err)
+		}
+		sent := map[ReplicaID]AppendRequest{}
+		for _, env := range out {
+			sent[env.To] = env.Msg.(AppendRequest)
+		}
+		return sent
+	}
+	sent := round(4 * time.Second)
+	if sent[2].State != nil {
+		t.Fatal("the state was sent to a follower that has it")
+	}
+
+	empty := newReplica(t, 2, &memStore{})
+	out, err := empty.Receive(0, 1, sent[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Receive(4*time.Second, 2, out[0].Msg); err != nil {
+		t.Fatal(err)
+	}
+	if r.AcceptedVersion() != version || !r.Ready() {
+		t.Fatal("an accepted version was taken back")
+	}
+	sent = round(4500 * time.Millisecond)
+	if sent[2].State == nil || sent[3].State != nil {
+		t.Fatal("only the follower without a state must get it again")
+	}
+	if _, err := empty.Receive(time.Second, 1, sent[2]); err != nil || empty.Unseeded() {
+		t.Fatalf("still without a state, error %v", err)
+	}
+}

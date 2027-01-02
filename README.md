@@ -15,6 +15,7 @@ Ray-Phase1/
   docs/               arquitectura, contrato, mapa de dependencias y registros de experimentos
   requirements.txt
 Go-Phase2/
+  domain/             dominio: especificación, estados, transiciones, errores y reconciliación; su estado se replica y no guarda instantes de ningún reloj
   replication/        réplica del estado del controlador: máquina de estados determinista, sin red ni reloj propios
   agent/              agente de un nodo: latidos, arrendamiento, autodetención y órdenes; máquina de estados determinista
   replication/sim/    simulador determinista: red con pérdidas, retrasos, duplicados y particiones; caídas; agentes y procesos simulados; comprobación de invariantes
@@ -83,7 +84,7 @@ Requiere Go 1.27 o posterior. No necesita Docker ni red: cinco réplicas, la red
 
 ```sh
 cd Go-Phase2
-go test ./...                                           # pruebas de la réplica y del agente, y 200 semillas por perfil de fallos
+go test ./...                                           # pruebas del dominio, de la réplica y del agente, y 200 semillas por perfil de fallos
 go test ./replication/sim/ -seeds 5000 -timeout 30m -v  # más semillas
 ```
 

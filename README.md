@@ -17,6 +17,9 @@ Ray-Phase1/
 Go-Phase2/
   domain/             dominio: especificación, estados, transiciones, errores y reconciliación; su estado se replica y no guarda instantes de ningún reloj
   replication/        réplica del estado del controlador: máquina de estados determinista, sin red ni reloj propios
+  replication/filestore/  estado de una réplica en disco: escritura atómica con fsync y cerrojo del directorio
+  replication/node/   réplica en tiempo real: temporizadores y mensajes entre réplicas por HTTP con token
+  cmd/controller/     programa del controlador: `init` y `run`
   agent/              agente de un nodo: latidos, arrendamiento, autodetención y órdenes; máquina de estados determinista
   replication/sim/    simulador determinista: red con pérdidas, retrasos, duplicados y particiones; caídas; agentes y procesos simulados; comprobación de invariantes
 AI_USE.md             declaración de uso de asistentes de IA
@@ -78,13 +81,34 @@ Cada script imprime sus comprobaciones (`[OK]` o `[FAIL]`) y termina con código
 
 **Antes de medir tiempos, comprueba el reloj de WSL.** Si el reloj de Windows está desincronizado, el de WSL salta (se observaron saltos de ±35 s) y Ray alarga las esperas mucho más allá de su plazo, lo que falsea los resultados. Sincroniza Windows (*Configuración → Hora e idioma → Sincronizar ahora*) y comprueba durante al menos dos minutos que `time.time()` y `time.monotonic()` avanzan igual.
 
-## Simulador de la replicación (Go)
+## Controlador replicado (Go)
 
-Requiere Go 1.27 o posterior. No necesita Docker ni red: cinco réplicas, la red, los discos y el reloj son simulados, y cada ejecución queda determinada por su semilla.
+Requiere Go 1.27 o posterior y Linux o WSL2. Son cinco réplicas, cada una con su directorio de datos. Por ahora eligen líder y replican el estado; todavía no atienden operaciones de clientes.
 
 ```sh
 cd Go-Phase2
-go test ./...                                           # pruebas del dominio, de la réplica y del agente, y 200 semillas por perfil de fallos
+go build -o /tmp/controller ./cmd/controller
+export REPLICA_TOKEN=un-secreto-compartido
+export CONTROLLER_ADDRS=1=127.0.0.1:8081,2=127.0.0.1:8082,3=127.0.0.1:8083,4=127.0.0.1:8084,5=127.0.0.1:8085
+for i in 1 2 3 4 5; do
+  mkdir -p /tmp/ctl/$i
+  REPLICA_ID=$i DATA_DIR=/tmp/ctl/$i /tmp/controller init        # una sola vez, antes del primer arranque
+  REPLICA_ID=$i DATA_DIR=/tmp/ctl/$i LISTEN_ADDR=127.0.0.1:808$i /tmp/controller run > /tmp/ctl/$i.log &
+done
+curl -H "Authorization: Bearer $REPLICA_TOKEN" http://127.0.0.1:8081/internal/status   # papel, término y versión de la réplica 1
+```
+
+`init` se niega a tocar un directorio que ya tiene estado. Una réplica que arranca sin haber pasado por `init` se trata como un disco perdido: no vota hasta que un líder le envía el estado. Es una protección adicional, no parte de la garantía: la réplica ha olvidado su voto, así que no hay que borrar discos a propósito. Si una escritura en disco falla, el proceso termina sin responder. El resto de variables está en `cmd/controller/config.go`.
+
+Las pruebas de `cmd/controller` arrancan cinco procesos reales, matan al líder con `SIGKILL`, lo congelan y comprueban el relevo. Matar procesos no prueba la resistencia a un corte de corriente.
+
+## Simulador de la replicación (Go)
+
+Requiere Go 1.27 o posterior. El simulador no necesita Docker ni red: cinco réplicas, la red, los discos y el reloj son simulados, y cada ejecución queda determinada por su semilla.
+
+```sh
+cd Go-Phase2
+go test ./...                                           # todas las pruebas: 200 semillas por perfil de fallos y, en Linux, también procesos reales en puertos locales
 go test ./replication/sim/ -seeds 5000 -timeout 30m -v  # más semillas
 ```
 
